@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """plant-watch: find where a plant's metrics, reports and spreadsheets disagree. Standard library only.
 
     python3 watch.py scan       PLANT_FOLDER                     # files, headers, sheets: for drafting sources.json

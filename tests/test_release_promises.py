@@ -270,6 +270,7 @@ def test_the_plugin_folder_stands_alone_and_holds_only_what_ships():
     kinds = {Path(n).suffix for n in names}
     assert kinds <= {".md", ".json", ".py", ".png", ""}, kinds
     assert not any(p in n for n in names for p in ("/tests/", "/bin/", "/hooks/", ".github", "requirements"))
+    assert not [n for n in names if (ROOT / n).read_bytes().startswith(b"#!")]
     for f in ("LICENSE", "NOTICE"):
         assert (ROOT / f).read_bytes() == (ROOT / "plugin" / f).read_bytes()
     for n in names:

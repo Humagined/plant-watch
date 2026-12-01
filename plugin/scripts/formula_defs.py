@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Definitions that live in formulas. Standard library only.
 
     python3 scripts/formula_defs.py WORKBOOK.xlsx [...]   [--json]

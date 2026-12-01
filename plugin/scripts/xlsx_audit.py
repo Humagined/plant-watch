@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Excel formula audit. Standard library only.
 
 Reads .xlsx/.xlsm at the XML level (formulas as written, cached values, error cells,
