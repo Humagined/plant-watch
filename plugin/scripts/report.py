@@ -103,7 +103,9 @@ def kpis_for(f):
 
 
 def model(cfg, state):
-    entries = [x for x in ledger.load(state).values() if x.get("active")]
+    # Findings a person dismissed or resolved are set aside: counted below, not shown as open problems.
+    entries = [x for x in ledger.load(state).values() if ledger.is_open(x)]
+    set_aside = [x for x in ledger.load(state).values() if x.get("active") and not ledger.is_open(x)]
     runs = [json.loads(l) for l in (Path(state) / "runs.jsonl").read_text(encoding="utf-8").splitlines()] \
         if (Path(state) / "runs.jsonl").exists() else []
     as_of = runs[-1]["as_of"] if runs else date.today().isoformat()
@@ -184,7 +186,7 @@ def model(cfg, state):
             questions.append({"question": x["question"], "from": x["title"], "stage": x.get("stage")})
     formula_defs = sorted([x for x in entries if x["kind"] == "formula_definition_conflict"],
                           key=lambda x: (-(x.get("workbooks") or 0), -(x.get("places") or 0), x["title"]))
-    return {"plant": cfg.get("plant", ""), "as_of": as_of, "previous": prev, "since": since, "entries": entries,
+    return {"plant": cfg.get("plant", ""), "set_aside": set_aside, "as_of": as_of, "previous": prev, "since": since, "entries": entries,
             "formula_defs": formula_defs, "excel_groups": groups,
             "rows": ranked, "use_cases": use_cases, "excel": excel, "audits": audits, "dictionary": dictionary,
             "questions": questions, "sources": cfg["sources"], "ready": ready, "ready_before": before}
@@ -263,6 +265,13 @@ def long_date(iso):
     return f"{d:%B} {d.day}, {d.year}"
 
 
+def fig_num(v):
+    """A figure as printed: whole numbers without decimals, a percentage like 89.7 with one."""
+    if v is None:
+        return "-"
+    return f"{v:,.0f}" if abs(v - round(v)) < 1e-9 else f"{v:,.1f}"
+
+
 def render_html(m):
     H = []
     a = H.append
@@ -271,7 +280,9 @@ def render_html(m):
     a(f"<header class='top'><div class='in'><div class='brand'>{mark.svg(77)}<span>Plant Watch</span></div>"
       f"<p class='eyebrow'>Metric Mismatch Report</p><h1>{e(m['plant'])}</h1>"
       f"<p>Data through {e(long_date(m['as_of']))}. {len(m['sources'])} sources and {len(m['audits'])} workbooks checked. "
-      "Findings are computed from the files listed here, not estimated.</p></div></header><main class='in'>")
+      "Findings are computed from the files listed here, not estimated."
+      + (f" {len(m['set_aside']):,} finding(s) your team dismissed or resolved aren't shown; the export has them."
+         if m.get("set_aside") else "") + "</p></div></header><main class='in'>")
     a("<div class='grid lift'>" + "".join(f"<div class='stat'><b>{n:,}</b><span>{e(t)}</span></div>" for n, t in counts(m)) + "</div>")
     ready = ready_lines(m)
     if ready:
@@ -344,11 +355,17 @@ def render_html(m):
                 ev = x.get("evidence") or {}
                 if ev.get("notes"):
                     a("<p class='muted'>Notes: " + "; ".join(f"“{e(n['line'])}”" for n in ev["notes"]) + "</p>")
-                if ev.get("figures"):
+                figs = ev.get("figures") or []
+                if figs and all("data" in g for g in figs):
                     a("<div class='tw'><table><tr><th>Line</th><th class='n'>Report</th><th class='n'>Data</th><th class='n'>Gap</th><th>Explained by</th></tr>")
-                    for g in ev["figures"]:
-                        a(f"<tr><td>{e(g.get('entity'))}</td><td class='n'>{g['report']:,.0f}</td><td class='n'>{g['data']:,.0f}</td>"
-                          f"<td class='n'>{g['gap']:,.0f}</td><td>{e(g.get('explained_by') or '-')}</td></tr>")
+                    for g in figs:
+                        a(f"<tr><td>{e(g.get('entity'))}</td><td class='n'>{fig_num(g['report'])}</td><td class='n'>{fig_num(g['data'])}</td>"
+                          f"<td class='n'>{fig_num(g['gap'])}</td><td>{e(g.get('explained_by') or '-')}</td></tr>")
+                    a("</table></div>")
+                elif figs:                      # figures that couldn't be compared: say why, not a gap
+                    a("<div class='tw'><table><tr><th>Line</th><th class='n'>Report</th><th>Why it wasn't compared</th></tr>")
+                    for g in figs:
+                        a(f"<tr><td>{e(g.get('entity'))}</td><td class='n'>{fig_num(g.get('report'))}</td><td>{e(g.get('why') or '')}</td></tr>")
                     a("</table></div>")
                 if ev.get("examples"):
                     keys = [k for k in ev["examples"][0].keys()]
@@ -541,7 +558,8 @@ def render_pdf(m):
     for ln in pdfmini.wrap(m["plant"], 32, pdfmini.DISPLAY, RIGHT - LEFT)[:2]:
         p.text(LEFT, y, ln, 32, pdfmini.DISPLAY, color=MIST)
         y -= 34
-    p.text(LEFT, y + 4, f"Data through {long_date(m['as_of'])}. {len(m['sources'])} sources and {len(m['audits'])} workbooks checked.",
+    p.text(LEFT, y + 4, f"Data through {long_date(m['as_of'])}. {len(m['sources'])} sources and {len(m['audits'])} workbooks checked."
+           + (f" {len(m['set_aside']):,} set aside by your team." if m.get("set_aside") else ""),
            10.5, color="#C9D2DC")
     w = (RIGHT - LEFT - 30) / 4
     for i, (n, t) in enumerate(counts(m)):

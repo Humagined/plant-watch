@@ -49,7 +49,9 @@ Write `plant-watch/state/extractions/<file name without extension>.json`:
 ```
 
 Values as plain numbers (no commas or units). `entity` is a machine id the data uses, or
-`total`. Later editions of the same series: read them against the saved template without
+`total`, or a line or cell name ("Line 3"). For a line or cell, ask once which machines make it up and
+add them to `entity_groups` in sources.json (see the setup reference); until then those figures show as
+"couldn't be compared", not as mismatches. A percentage is recorded as printed (89.7, not 0.897). Later editions of the same series: read them against the saved template without
 asking again, unless a label is new or missing, then ask about that label only.
 
 **A spreadsheet or linked report** (Excel, CSV, a SharePoint/OneDrive workbook) gets the same

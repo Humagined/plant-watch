@@ -8,7 +8,7 @@ import json
 import re
 import statistics
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pdftext
@@ -30,17 +30,47 @@ def src_label(cfg, sid):
 
 # ---------------------------------------------------------------- shared shapes
 
+def is_ratio(metric):
+    """A percentage (availability, performance, % to budget): averaged, never added up."""
+    return METRICS.get(metric, {}).get("unit") == "%"
+
+
+def derived_from(metric, facts):
+    """How a percentage is built from counts in the data, when both are there: metrics.json gives availability
+    "from" downtime (part) and planned production time (whole), so it is (planned - downtime) / planned over
+    the whole period, weighted by planned time, the way an OEE report calculates it. None when the data lacks
+    either one."""
+    spec = METRICS.get(metric, {}).get("from")
+    if not spec:
+        return None
+    have = {m for f in facts for m in (spec["part"], spec["whole"]) if f.get(m) is not None}
+    return spec if have == {spec["part"], spec["whole"]} else None
+
+
+def entity_members(cfg, ent):
+    """The machines a report's entity stands for: itself, or its group in sources.json
+    ("entity_groups": {"Line 3": ["HAAS-VF2-01", "HAAS-VF2-02"]})."""
+    return set((cfg.get("entity_groups") or {}).get(ent) or [ent])
+
+
 def cells_by_source(facts, metric):
-    """{source: {(date, shift, entity): value}} and {source: {cell: {category: value}}}."""
+    """{source: {(date, shift, entity): value}} and {source: {cell: {category: value}}}.
+    Counts and minutes add up within a cell; a percentage is the cell's average."""
     vals, cats = defaultdict(lambda: defaultdict(float)), defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+    n = defaultdict(lambda: defaultdict(int))
     for f in facts:
         v = f.get(metric)
         if v is None:
             continue
         cell = (f["date"], f["shift"], f["entity"])
         vals[f["source"]][cell] += v
-        if f.get("category"):
+        n[f["source"]][cell] += 1
+        if f.get("category") and not is_ratio(metric):
             cats[f["source"]][cell][f["category"]] += v
+    if is_ratio(metric):
+        for sid, cells in vals.items():
+            for c in cells:
+                cells[c] /= n[sid][c]
     return vals, cats
 
 
@@ -56,7 +86,11 @@ def record_source(cfg, metric, dictionary, candidates):
 
 
 def dated_notes(notes, metric, year):
-    """Notes lines that start with a date and mention the metric: [(date, source, line)]."""
+    """Notes lines that start with a date and mention the metric: [(date, source, line)].
+    `year` is the data's last day (or a year): a note's day and month take the year that puts it on or
+    before that day, so "28 Dec" in data running into January is last December."""
+    latest = year if isinstance(year, date) else None
+    year = latest.year if latest else year
     syns = METRICS.get(metric, {}).get("synonyms", [metric])
     out = []
     for sid, lines in notes.items():
@@ -65,6 +99,8 @@ def dated_notes(notes, metric, year):
             if not m or not any(s in line.lower() for s in syns):
                 continue
             d = S.to_date(f"{m.group(1)} {m.group(2).title()} {year}")
+            if d and latest and d > latest + timedelta(days=7):
+                d = S.to_date(f"{m.group(1)} {m.group(2).title()} {year - 1}") or d
             if d:
                 out.append((d, sid, line.strip()))
     return out
@@ -75,7 +111,7 @@ def dated_notes(notes, metric, year):
 def definitions(cfg, facts, notes, dictionary):
     found = []
     metrics = sorted({m for f in facts for m in METRICS if f.get(m) is not None})
-    year = max((f["date"].year for f in facts), default=date.today().year)
+    year = max((f["date"] for f in facts), default=date.today())
     for metric in metrics:
         vals, cats = cells_by_source(facts, metric)
         if len(vals) < 2:
@@ -194,7 +230,7 @@ def definitions(cfg, facts, notes, dictionary):
 
 def keys(cfg, facts, notes):
     found = []
-    year = max((f["date"].year for f in facts), default=date.today().year)
+    year = max((f["date"] for f in facts), default=date.today())
     for src in cfg["sources"]:
         if not (src.get("key") and src.get("key_master")):
             continue
@@ -227,16 +263,24 @@ def keys(cfg, facts, notes):
                           "evidence": {"notes": ev, "examples": [{"file": f["file"], "row": f["row"], "typed": f["key"],
                                                                   "matches": fx} for f, fx in drift[:5]]},
                           "question": METRICS["job_key"]["question"], "id_parts": [src["id"], "format"]})
+        by_key = defaultdict(list)                     # one finding per job number, however many rows type it
         for f in orphans:
-            hint = _transposition(f["key"], master, prefixes)
+            by_key[f["key"]].append(f)
+        for key, fs in by_key.items():
+            fs.sort(key=lambda f: (f["date"], f["file"], f["row"]))
+            f = fs[0]
+            hint = _transposition(key, master, prefixes)
+            where = "; ".join(f"{x['file']} row {x['row']} ({S.day(x['date'])}, shift {x['shift']}, {x['entity']})"
+                              for x in fs[:5]) + (f"; and {len(fs) - 5} more" if len(fs) > 5 else "")
             found.append({"kind": "orphan_key", "category": "keys", "metric": "job_key", "stage": stage,
-                          "onset": f["date"], "sources": [src["id"], src["key_master"]], "value": f["key"],
-                          "title": f"{src_label(cfg, src['id'])}: job {f['key']} matches no work order",
-                          "detail": f"{f['file']} row {f['row']} ({S.day(f['date'])}, shift {f['shift']}, {f['entity']})"
-                                    + (f". Likely a typo of {hint}: two digits swapped." if hint else "."),
-                          "evidence": {"file": f["file"], "row": f["row"], "likely": hint},
+                          "onset": f["date"], "sources": [src["id"], src["key_master"]], "value": key, "rows": len(fs),
+                          "title": f"{src_label(cfg, src['id'])}: job {key} matches no work order"
+                                   + (f" ({len(fs)} rows)" if len(fs) > 1 else ""),
+                          "detail": where + (f". Likely a typo of {hint}: two digits swapped." if hint else "."),
+                          "evidence": {"file": f["file"], "row": f["row"], "likely": hint,
+                                       "rows": [{"file": x["file"], "row": x["row"]} for x in fs[:20]]},
                           "question": "Which job was this? Ask the shift lead before anyone corrects it.",
-                          "id_parts": [src["id"], "orphan", f["key"]]})
+                          "id_parts": [src["id"], "orphan", key]})
     return found
 
 
@@ -312,8 +356,9 @@ def anomalies(cfg, facts, dictionary):
     if days_by:
         alld = set().union(*days_by.values())
         for sid, ds in days_by.items():
+            works = {x.weekday() for x in ds}           # a source that never runs on Sundays isn't missing Sunday
             for d in sorted(alld - ds):
-                if d > min(ds):
+                if d > min(ds) and d.weekday() in works:
                     found.append({"kind": "missing_day", "category": "anomaly", "metric": None, "stage": None,
                                   "onset": d, "sources": [sid], "title": f"{src_label(cfg, sid)} has no rows for {S.day(d)}",
                                   "detail": "Other sources have data for that day.", "evidence": {},
@@ -406,25 +451,72 @@ def reports(cfg, facts, extractions, dictionary):
             if fig.get("verified") is not False and fig["metric"] in METRICS:
                 by_metric[fig["metric"]].append(fig)
         for metric, figs in by_metric.items():
-            vals, cats = cells_by_source(facts, metric)
+            spec = derived_from(metric, facts)
+            if spec:
+                # Calculated from the minutes: the whole's cells are the ones picked; the part follows its own record.
+                vals, cats = cells_by_source(facts, spec["whole"])
+                pvals, pcats = cells_by_source(facts, spec["part"])
+                prec = record_source(cfg, spec["part"], dictionary, set(pvals))
+                pentry = (dictionary or {}).get(spec["part"]) or {}
+                pexclude = set(pentry.get("exclude_categories", [])) if pentry.get("status") == "confirmed" else set()
+            else:
+                vals, cats = cells_by_source(facts, metric)
             if not vals:
                 continue
-            rec = record_source(cfg, metric, dictionary, set(vals))
+            rec = record_source(cfg, spec["whole"] if spec else metric, dictionary, set(vals))
             entry = (dictionary or {}).get(metric) or {}
             exclude = set(entry.get("exclude_categories", [])) if entry.get("status") == "confirmed" else set()
-            diffs = []
+            # e.g. "(planned production time - downtime) / planned production time (Shift log, MES downtime)"
+            pl, wl = (METRICS[spec["part"]]["label"].lower(), METRICS[spec["whole"]]["label"].lower()) if spec else ("", "")
+            basis_label = ((f"({wl} - {pl}) / {wl}" if spec.get("complement") else f"{pl} / {wl}")
+                           + f" ({src_label(cfg, rec)}, {src_label(cfg, prec)})"
+                           + (" under your definition" if pexclude else "")) if spec else None
+            diffs, unplaced = [], []
+            known = {c[2] for c in vals[rec]}
             for fig in figs:
                 ent = fig.get("entity", "total")
                 fs, fe = _fig_period(ex, fig)
                 if not (fs and fe):
                     continue
-                pick = [c for c in vals[rec] if fs <= c[0] <= fe and (ent == "total" or c[2] == ent)]
+                members = None if ent == "total" else entity_members(cfg, ent)
+                if members is not None and not members & known:
+                    # "Line 3" with no machines mapped to it: not a mismatch, a question.
+                    unplaced.append({"entity": ent, "report": fig["value"], "page": fig.get("page"), "sheet": fig.get("sheet"),
+                                     "cell": fig.get("cell"), "quote": fig.get("quote"),
+                                     "why": f"no machine in {src_label(cfg, rec)} is called {ent} or mapped to it"})
+                    continue
+                pick = [c for c in vals[rec] if fs <= c[0] <= fe and (members is None or c[2] in members)]
+                rec_kind = next((s.get("kind") for s in cfg["sources"] if s["id"] == rec), None)
+                if not pick and not (rec_kind == "events" and not is_ratio(metric)):
+                    # An event log with no rows for the period means none happened (zero); a table with no
+                    # rows means the data is missing, so the figure can't be checked.
+                    unplaced.append({"entity": ent, "report": fig["value"], "page": fig.get("page"), "sheet": fig.get("sheet"),
+                                     "cell": fig.get("cell"), "quote": fig.get("quote"),
+                                     "why": f"{src_label(cfg, rec)} has no rows for {S.day(fs)} to {S.day(fe)}"})
+                    continue
                 code_tot = defaultdict(float)
-                for c in pick:
-                    for k, v in cats[rec].get(c, {}).items():
-                        code_tot[k] += v
-                # The figure the definition gives: the record, less whatever the definition leaves out.
-                src_val = sum(vals[rec][c] for c in pick) - sum(code_tot[x] for x in exclude)
+                if spec:
+                    whole = sum(vals[rec][c] for c in pick)
+                    ppick = [c for c in pvals[prec] if fs <= c[0] <= fe and (members is None or c[2] in members)]
+                    part = sum(pvals[prec][c] for c in ppick) - sum(pcats[prec].get(c, {}).get(x, 0) for c in ppick
+                                                                     for x in pexclude)
+                    if whole <= 0:
+                        unplaced.append({"entity": ent, "report": fig["value"], "page": fig.get("page"),
+                                         "sheet": fig.get("sheet"), "cell": fig.get("cell"), "quote": fig.get("quote"),
+                                         "why": f"{src_label(cfg, rec)} has no {wl} for {S.day(fs)} to {S.day(fe)}"})
+                        continue
+                    src_val = 100 * ((whole - part) if spec.get("complement") else part) / whole
+                elif is_ratio(metric):
+                    # The average of the machine-shifts; a fraction (0.897) is read as a percentage (89.7).
+                    src_val = sum(vals[rec][c] for c in pick) / len(pick)
+                    if all(abs(vals[rec][c]) <= 1.0 for c in pick) and abs(fig["value"]) > 1.5:
+                        src_val *= 100
+                else:
+                    for c in pick:
+                        for k, v in cats[rec].get(c, {}).items():
+                            code_tot[k] += v
+                    # The figure the definition gives: the record, less whatever the definition leaves out.
+                    src_val = sum(vals[rec][c] for c in pick) - sum(code_tot[x] for x in exclude)
                 diff = src_val - fig["value"]
                 if abs(diff) < TOL:
                     continue
@@ -437,6 +529,17 @@ def reports(cfg, facts, extractions, dictionary):
                 diffs.append({"entity": ent, "start": fs, "end": fe, "report": fig["value"], "data": src_val, "gap": diff,
                               "explained_by": code, "page": fig.get("page"), "sheet": fig.get("sheet"),
                               "cell": fig.get("cell"), "quote": fig.get("quote")})
+            if unplaced:
+                ents = sorted({u["entity"] for u in unplaced})
+                found.append({
+                    "kind": "report_unplaced", "category": "report", "metric": metric, "stage": stage_of(metric),
+                    "onset": S.to_date(ex.get("published")) or end, "report": ex["file"], "sources": [ex["file"], rec],
+                    "title": f"{ex['file']}: {len(unplaced)} {METRICS[metric]['label'].lower()} figure(s) couldn't be compared",
+                    "detail": "; ".join(f"{u['entity']} ({u['report']:,.1f}): {u['why']}" for u in unplaced[:5]) + ".",
+                    "evidence": {"figures": unplaced[:8]},
+                    "question": (f"Which machines make up {', '.join(ents)}?" if any("mapped" in u["why"] for u in unplaced)
+                                 else "Is data for the report's period missing, or does the report cover another period?"),
+                    "id_parts": [ex["file"], metric, "unplaced"]})
             if diffs:
                 codes = {d["explained_by"] for d in diffs}
                 code = codes.pop() if len(codes) == 1 else None
@@ -445,11 +548,13 @@ def reports(cfg, facts, extractions, dictionary):
                     code = "+" + "+".join(sorted({x for d in diffs for x in d["explained_by"].lstrip("+").split("+")}))
                 tot = next((d for d in diffs if d["entity"] == "total"), None)
                 counts = " and ".join(code.lstrip("+").split("+")) if code and code.startswith("+") else None
-                basis = src_label(cfg, rec) + (" under your definition" if exclude else "")
+                basis = basis_label or (src_label(cfg, rec) + (" under your definition" if exclude else ""))
                 if tot:
                     span = (f"{S.day(tot['start'])}" if tot["start"] == tot["end"]
                             else f"{S.day(tot['start'])} to {S.day(tot['end'])}")
-                    detail = (f"For {span} the report shows {tot['report']:,.0f} where {basis} has {tot['data']:,.0f}."
+                    fmt = ",.1f" if is_ratio(metric) else ",.0f"
+                    detail = (f"For {span} the report shows {tot['report']:{fmt}} where {basis} "
+                              f"{'gives' if spec else 'has'} {tot['data']:{fmt}}."
                               + (f" {len(diffs) - 1} other figure(s) differ too." if len(diffs) > 1 else ""))
                 else:
                     detail = f"{len(diffs)} figures differ from {basis}."
@@ -461,9 +566,10 @@ def reports(cfg, facts, extractions, dictionary):
                     "kind": "report_vs_source", "category": "report", "metric": metric, "stage": stage_of(metric),
                     "onset": S.to_date(ex.get("published")) or (min(d["start"] for d in diffs)
                                                                  if any(f.get("date") or f.get("period") for f in figs) else end),
-                    "report": ex["file"], "sources": [ex["file"], rec],
+                    "report": ex["file"], "sources": [ex["file"], rec] + ([prec] if spec and prec != rec else []),
                     "code": code, "gap": tot["gap"] if tot else sum(d["gap"] for d in diffs),
-                    "title": f"{ex['file']}: {METRICS[metric]['label'].lower()} doesn't match {src_label(cfg, rec)}"
+                    "title": f"{ex['file']}: {METRICS[metric]['label'].lower()} doesn't match "
+                             + (basis_label.split(" (")[0] if spec else src_label(cfg, rec))
                              + (f" (it counts {counts}, which your definition leaves out)" if counts else
                                 f" (it leaves out {code})" if code else ""),
                     "detail": detail,
@@ -527,13 +633,7 @@ def place_excel(cfg, audit_result, registered):
     default_stage = registered.get(audit_result["workbook"])
 
     def metric_for_text(text):
-        t = (text or "").lower()
-        for m, info in METRICS.items():
-            if m == "job_key":
-                continue
-            if any(re.search(rf"(?<![a-z]){re.escape(s)}(?![a-z])", t) for s in info["synonyms"]):
-                return m
-        return None
+        return metric_for_label(text)
 
     def metric_for_cell(sheet, a1):
         pos = xa.split_cell(a1) if re.fullmatch(r"[A-Z]{1,3}\d+", a1 or "") else None
@@ -593,10 +693,19 @@ def _cell_identity(wb, f):
 # ---------------------------------------------------------------- definitions that live in formulas
 
 def metric_for_label(label):
-    """The known metric a label names, if any (by its synonyms)."""
+    """The known metric a label names, if any. A phrase beats a single word, longest phrase first, so
+    "Planned production time" is planned time (not a planned quantity) and "Annual plan" is budget; among
+    single words the first metric in metrics.json wins, as before."""
     t = (label or "").lower()
+
+    def hit(s):
+        return re.search(rf"(?<![a-z]){re.escape(s)}(?![a-z])", t)
+    phrases = sorted(((len(s), -k, m) for k, (m, info) in enumerate(METRICS.items()) if m != "job_key"
+                      for s in info["synonyms"] if " " in s.strip() and hit(s)), reverse=True)
+    if phrases:
+        return phrases[0][2]
     for m, info in METRICS.items():
-        if m != "job_key" and any(re.search(rf"(?<![a-z]){re.escape(s)}(?![a-z])", t) for s in info["synonyms"]):
+        if m != "job_key" and any(hit(s) for s in info["synonyms"]):
             return m
     return None
 

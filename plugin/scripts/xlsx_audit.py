@@ -55,7 +55,29 @@ SLOPE SMALL SORT SORTBY SQRT STDEV STDEV.P STDEV.S STDEVA SUBSTITUTE SUBTOTAL SU
 T TAKE TAN TEXT TEXTAFTER TEXTBEFORE TEXTJOIN TEXTSPLIT TIME TIMEVALUE TODAY TOCOL TOROW TRANSPOSE TREND TRIM
 TRUE TRUNC TYPE UNIQUE UPPER VALUE VAR VAR.P VAR.S VLOOKUP VSTACK WEEKDAY WEEKNUM WORKDAY WORKDAY.INTL XIRR XLOOKUP
 XMATCH XNPV XOR YEAR YEARFRAC ISOWEEKNUM GETPIVOTDATA CELL INFO SHEET SHEETS FORMULATEXT ARRAYTOTEXT VALUETOTEXT
+ACCRINT ACOSH ACOT ARABIC AREAS ASIN ASINH ATAN ATAN2 ATANH AVEDEV BASE BIN2DEC BINOM.DIST BYCOL BYROW COMBIN COMBINA
+CONFIDENCE.NORM CONFIDENCE.T COS COSH COT COUNTUNIQUE COUPDAYS COVARIANCE.P COVARIANCE.S CUBEKPIMEMBER CUBEMEMBER
+CUBEMEMBERPROPERTY CUBERANKEDMEMBER CUBESET CUBESETCOUNT CUBEVALUE DAVERAGE DAYS360 DCOUNT DCOUNTA DEC2BIN DEC2HEX
+DECIMAL DELTA DEVSQ DGET DISC DMAX DMIN DOLLARDE DOLLARFR DPRODUCT DSUM DURATION EFFECT ENCODEURL EXPAND EXPON.DIST
+F.DIST F.TEST FACT FILTERXML FISHER FREQUENCY GAMMA GCD GEOMEAN GESTEP GROUPBY HARMEAN HEX2DEC IMAGE ISFORMULA
+ISOMITTED ISPMT KURT LCM LOGEST LOGNORM.DIST MAKEARRAY MAP MDETERM MEDIANIFS MINVERSE MIRR MMULT MODE.MULT MODE.SNGL
+MONTHS MULTINOMIAL MUNIT NEGBINOM.DIST NOMINAL NORM.DIST NORM.INV NORM.S.DIST NORM.S.INV NORMDIST NORMINV NUMBERVALUE
+PEARSON PERCENTILE.EXC PERCENTRANK.EXC PERCENTRANK.INC PERMUT PHONETIC PIVOTBY POISSON.DIST PRICE PROB QUARTILE.EXC
+QUARTILE.INC RANK.AVG RECEIVED REDUCE REGEXEXTRACT REGEXREPLACE REGEXTEST ROMAN RRI RSQ RTD SCAN SEC SERIESSUM SINH
+SKEW SLN STANDARDIZE STDEVP STDEVPA STEYX STOCKHISTORY SUMSQ SUMX2MY2 SUMX2PY2 SUMXMY2 SYD T.DIST T.INV T.TEST TANH
+TBILLPRICE TRIMMEAN TRIMRANGE UNICHAR UNICODE VARA VARP VARPA VDB WEBSERVICE WEIBULL.DIST WRAPCOLS WRAPROWS YIELD
+Z.TEST PERCENTOF
 """.split())
+MONTH_WORDS = {"jan": "jan", "january": "jan", "feb": "feb", "february": "feb", "mar": "mar", "march": "mar",
+               "apr": "apr", "april": "apr", "may": "may", "jun": "jun", "june": "jun", "jul": "jul", "july": "jul",
+               "aug": "aug", "august": "aug", "sep": "sep", "sept": "sep", "september": "sep", "oct": "oct",
+               "october": "oct", "nov": "nov", "november": "nov", "dec": "dec", "december": "dec"}
+UNIT_FACTORS = {"60", "24", "1440", "3600", "86400", "1000", "1000000", "7", "52", "365", "12"}   # minutes, hours, k, weeks...
+
+
+def month_in(text):
+    """The month a name is about ("Nov", "november_log", "Oct 2026"), as a whole word; None for "Marketing"."""
+    return next((MONTH_WORDS[w] for w in re.findall(r"[a-z]+", (text or "").lower()) if w in MONTH_WORDS), None)
 
 REF_RE = re.compile(r"""
     (?<![A-Za-z0-9_.\]])
@@ -155,11 +177,17 @@ class Workbook:
         for name, _, target in self.sheets:
             cells, hidden, masters = {}, set(), {}
             root = ET.fromstring(safeio.book_part(z, target))
+            rn = 0
             for row in root.iter(M + "row"):
+                # r is optional on rows and cells: without it, a row follows the last one and a cell the last cell.
+                rn = int(row.get("r")) if row.get("r") else rn + 1
                 if row.get("hidden") in ("1", "true"):
-                    hidden.add(int(row.get("r")))
+                    hidden.add(rn)
+                cn = 0
                 for c in row.findall(M + "c"):
-                    pos = split_cell(c.get("r"))
+                    pos = split_cell(c.get("r")) if c.get("r") else None
+                    pos = pos or (cn + 1, rn)
+                    cn = pos[0]
                     t = c.get("t")
                     v = c.find(M + "v")
                     f = c.find(M + "f")
@@ -339,6 +367,31 @@ def calls(formula):
     return found
 
 
+def _is_total_of(formula, sheet, col, row):
+    """An aggregate (SUM, AVERAGE, COUNT, SUBTOTAL...) over a range of its own column that ends above it."""
+    for name, args in calls(formula):
+        if name in AGG:
+            for arg in args:
+                for r in refs_in(arg, sheet):
+                    if r["kind"] == "range" and r["sheet"] == sheet and r["c1"] <= col <= r["c2"] and r["r2"] < row:
+                        return True
+    return False
+
+
+def _tested(ref, fcalls):
+    """True when an IF/IFS condition tests the divisor (IF(C2=0,..), IF(C2<>0,..), IF(ISBLANK(C2),..))."""
+    a1 = f"{col_letters(ref.get('c1', 0))}{ref.get('r1', 0)}" if ref.get("kind") == "cell" else None
+    if not a1:
+        return False
+    pat = re.compile(r"(?<![A-Za-z0-9_])\$?" + re.escape(re.match(r"[A-Z]+", a1).group(0)) + r"\$?"
+                     + re.escape(re.search(r"\d+", a1).group(0)) + r"(?!\d)")
+    for name, args in fcalls:
+        conds = args[:1] if name == "IF" else args[0::2] if name == "IFS" else []
+        if any(pat.search(blank_strings(c or "")) for c in conds):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------- the audit
 
 USED_BY_KEEP = 20   # formulas listed per hidden-row finding (the count is always exact)
@@ -361,7 +414,7 @@ def audit(path, period_hint=None):
                   "workbook": wb.name, "sheet": sheet, "cell": cell, "formula": formula, "cached": cached,
                   "problem": problem, "fix": fix, **extra})
 
-    period = period_hint or next((m for m in MONTHS if re.search(rf"(?<![a-z]){m}", wb.name.lower())), None)
+    period = period_hint or month_in(Path(wb.name).stem)
     formula_cells = [(s, pos, c) for s in wb.sheet_names for pos, c in wb.cells[s].items() if c["formula"]]
     defined_upper = {n.upper() for n in wb.defined_names}
 
@@ -406,7 +459,7 @@ def audit(path, period_hint=None):
                     cached=c["error"], will_show="#REF!")
                 fixed_here.add("missing")
             elif period and r["sheet"] != sheet:
-                other = next((m for m in MONTHS if re.search(rf"(?<![a-z]){m}", r["sheet"].lower())), None)
+                other = month_in(r["sheet"])
                 if other and other != period:
                     add("wrong_period_sheet", sheet, a1,
                         f"This {period.title()} workbook takes a figure from the '{r['sheet']}' sheet, a different month.",
@@ -441,10 +494,16 @@ def audit(path, period_hint=None):
                                    for rr in range(r["r1"], r["r2"] + 1)):
                                 add("empty_range", sheet, a1, f"{name} runs over {r['text']}, which is empty.",
                                     "Point it at the cells that hold the data.", formula=f, cached=c["error"])
-        # Division by a blank or zero cell
+        # Division by a blank or zero cell (unless the formula guards it with IFERROR/IFNA or an IF that tests it)
         text = blank_strings(f)
+        fcalls = calls(f)
+        caught = any(n in ("IFERROR", "IFNA") for n, _ in fcalls)
         for m in re.finditer(r"/\s*(" + REF_RE.pattern + r")", text, re.X):
             r = refs_in(m.group(1), sheet)
+            if caught:
+                break
+            if r and _tested(r[0], fcalls):
+                continue
             if r and r[0]["kind"] == "cell" and not r[0]["external"] and r[0]["sheet"] in wb.sheet_names:
                 tpos = (r[0]["c1"], r[0]["r1"])
                 tc = wb.value(r[0]["sheet"], tpos)
@@ -563,6 +622,8 @@ def audit(path, period_hint=None):
                     form = forms[rr]
                     if form == common:
                         continue
+                    if _is_total_of(cell["formula"], sheet, col, rr):
+                        continue          # a total, average or count of the rows above it: a total row, not a break
                     extra = form.replace(common.rstrip(), "") if form.startswith(common.rstrip()) else None
                     if extra and re.fullmatch(r"\s*[-+*/]\s*\d+(\.\d+)?\s*", extra):
                         add("hardcoded_constant", sheet, a1,
@@ -588,8 +649,9 @@ def audit(path, period_hint=None):
         if shapes[(sheet, pos[0])][r1c1(c["formula"], pos)] >= 3:
             continue  # the same constant down a whole column is a design choice, not a hidden tweak
         text = blank_strings(c["formula"])
-        arith = [m.group(1) for m in re.finditer(r"[-+*/]\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_.:(])", text[1:])]
-        arith = [x for x in arith if x not in ("0", "1", "100")]
+        arith = [(m.group(1), m.group(2)) for m in re.finditer(r"([-+*/])\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_.:(])", text[1:])]
+        # 0, 1 and 100 mean nothing hidden; *60, /24, /1000 and the like convert units, which is not an adjustment.
+        arith = [x for op, x in arith if x not in ("0", "1", "100") and not (op in "*/" and x in UNIT_FACTORS)]
         if arith and not any(n in KNOWN_FUNCS for n, _ in calls(c["formula"]) if n in ("ROUND", "VLOOKUP", "INDEX")):
             add("hardcoded_constant", sheet, a1, f"The formula hides a typed value ({', '.join(arith)}).",
                 "Put the value in its own labeled input cell and reference it.", formula=c["formula"], cached=c["error"])

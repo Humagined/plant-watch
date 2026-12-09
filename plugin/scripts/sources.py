@@ -66,23 +66,46 @@ def files_for(cfg, src):
     return []
 
 
-def to_date(v):
+TIME_TAIL = re.compile(r"[ T]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\s*([AaPp]\.?[Mm]\.?)?\s*(Z|[+-]\d{2}:?\d{2})?$")
+SERIAL_MIN, SERIAL_MAX = 18264, 109574      # Excel day numbers for 1950-01-01 and 2199-12-31
+
+
+def to_date(v, fmt=None):
+    """A date from a cell: a date, an ISO date or timestamp, an Excel day number, 20261125, or US
+    month/day/year (a source can name its own format, e.g. "date_format": "%d/%m/%Y"). None if it
+    isn't one: a bare number outside 1950-2199 is a quantity, not a date."""
     if v is None or v == "":
         return None
+    if isinstance(v, datetime):
+        return v.date()
     if isinstance(v, date):
         return v
     s = str(v).strip()
-    if re.fullmatch(r"\d+(\.\d+)?", s):          # Excel serial
-        return date(1899, 12, 30) + timedelta(days=int(float(s)))
+    if fmt:
+        for cand in (s, TIME_TAIL.sub("", s)):
+            try:
+                return datetime.strptime(cand, fmt).date()
+            except ValueError:
+                pass
+        return None
+    if re.fullmatch(r"\d{8}", s):                                # 20261125
+        try:
+            return datetime.strptime(s, "%Y%m%d").date()
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d+(\.\d+)?", s):                          # Excel day number
+        n = float(s)
+        return date(1899, 12, 30) + timedelta(days=int(n)) if SERIAL_MIN <= n <= SERIAL_MAX else None
     try:
         return date.fromisoformat(s[:10])
     except ValueError:
         pass
-    for f in ("%m/%d/%Y", "%m/%d/%y", "%d %b %Y", "%b %d, %Y"):
-        try:
-            return datetime.strptime(s, f).date()
-        except ValueError:
-            pass
+    for cand in (s, TIME_TAIL.sub("", s)):
+        for f in ("%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d-%b-%y"):
+            try:
+                return datetime.strptime(cand, f).date()
+            except ValueError:
+                pass
     return None
 
 
@@ -91,6 +114,15 @@ def num(v):
         return float(str(v).replace(",", "").strip())
     except (TypeError, ValueError):
         return None
+
+
+def _unique(header):
+    """A repeated column name gets a number ("Scrap", "Scrap (2)"), so the second column isn't lost."""
+    seen, out = {}, []
+    for h in header:
+        seen[h] = seen.get(h, 0) + 1
+        out.append(h if seen[h] == 1 or not h else f"{h} ({seen[h]})")
+    return out
 
 
 def read_table(path, sheet=None):
@@ -105,7 +137,7 @@ def read_table(path, sheet=None):
             return [], [], []
         max_col = max(c for c, _ in cells)
         max_row = max(r for _, r in cells)
-        header = [str((cells.get((c, 1)) or {}).get("value") or "").strip() for c in range(1, max_col + 1)]
+        header = _unique([str((cells.get((c, 1)) or {}).get("value") or "").strip() for c in range(1, max_col + 1)])
         rows, nums = [], []
         for r in range(2, max_row + 1):
             vals = [(cells.get((c, r)) or {}).get("value") for c in range(1, max_col + 1)]
@@ -121,7 +153,7 @@ def read_table(path, sheet=None):
     raw = list(csv.reader(io.StringIO(text, newline="")))
     if not raw:
         return [], [], []
-    header = [h.strip() for h in raw[0]]
+    header = _unique([h.strip() for h in raw[0]])
     rows = [dict(zip(header, r)) for r in raw[1:] if any(x.strip() for x in r)]
     return header, rows, list(range(2, len(rows) + 2))
 
@@ -169,17 +201,25 @@ def sheet_lines(path, sheet):
     return lines
 
 
-def facts(cfg, as_of=None):
+def facts(cfg, as_of=None, skipped=None):
     """Normalized records from rows/events sources:
-    {source, file, row, date, shift, entity, key, category, metric: value ...}"""
+    {source, file, row, date, shift, entity, key, category, metric: value ...}
+    A row whose date cell holds something that isn't a date is never dropped silently: pass a list as
+    `skipped` and it gets (source id, file name, [row numbers], [first values])."""
     out = []
     for src in cfg["sources"]:
         if src.get("kind") not in ("rows", "events"):
             continue
         for path in files_for(cfg, src):
             header, rows, nums = table(path, src.get("sheet"))
+            bad, bad_vals = [], []
             for row, rn in zip(rows, nums):
-                d = to_date(row.get(src["date"]))
+                raw = row.get(src["date"])
+                d = to_date(raw, src.get("date_format"))
+                if d is None and raw not in (None, "") and str(raw).strip():
+                    bad.append(rn)
+                    if len(bad_vals) < 3:
+                        bad_vals.append(str(raw).strip())
                 if d is None or (as_of and d > as_of):
                     continue
                 rec = {"source": src["id"], "file": path.name, "row": rn, "date": d,
@@ -190,6 +230,8 @@ def facts(cfg, as_of=None):
                 for metric, col in src.get("measures", {}).items():
                     rec[metric] = num(row.get(col))
                 out.append(rec)
+            if bad and skipped is not None:
+                skipped.append((src["id"], path.name, bad, bad_vals))
     return out
 
 
@@ -200,9 +242,10 @@ def codes(cfg):
         if src.get("kind") != "codes":
             continue
         for path in files_for(cfg, src):
-            _, rows, _ = table(path)
-            out[src["id"]] = {str(r[src["code"]]).strip(): {k: str(r.get(k, "")).strip() for k in src.get("flags", {})}
-                              for r in rows}
+            _, rows, _ = table(path, src.get("sheet"))
+            out.setdefault(src["id"], {}).update(
+                {str(r[src["code"]]).strip(): {k: str(r.get(k, "")).strip() for k in src.get("flags", {})}
+                 for r in rows if r.get(src["code"]) not in (None, "")})
     return out
 
 
@@ -210,7 +253,7 @@ def master_keys(cfg, src_id):
     src = next(s for s in cfg["sources"] if s["id"] == src_id)
     keys = set()
     for path in files_for(cfg, src):
-        _, rows, _ = table(path)
+        _, rows, _ = table(path, src.get("sheet"))
         keys |= {str(r[src["key"]]).strip() for r in rows if r.get(src["key"])}
     return keys
 
@@ -220,8 +263,9 @@ def notes(cfg):
     out = {}
     for src in cfg["sources"]:
         if src.get("notes_sheet"):
-            for path in files_for(cfg, src):
-                out[src["id"]] = sheet_lines(path, src["notes_sheet"])
+            lines = out.setdefault(src["id"], [])
+            for path in files_for(cfg, src):          # every file's notes, not just the last one's
+                lines += [ln for ln in sheet_lines(path, src["notes_sheet"]) if ln not in lines]
     return out
 
 
@@ -249,6 +293,7 @@ def _formula_print(path):
     """Same sheets and same formulas in the same cells: the same workbook, whatever values it last saved."""
     import hashlib
     h = hashlib.sha256()
+    formulas = 0
     try:
         with safeio.open_book(path) as z:
             for n in sorted(z.namelist()):
@@ -260,9 +305,13 @@ def _formula_print(path):
                         h.update(n.encode())
                         for cell, f in re.findall(r'<c r="([A-Z]+\d+)"[^>]*>\s*(<f[^>]*?(?:/>|>.*?</f>))', xml, re.S):
                             h.update(f"{cell}={f};".encode())
+                            formulas += 1
+                        # An error showing in one copy and not another is a difference the audit must see.
+                        for cell, v in re.findall(r'<c r="([A-Z]+\d+)"[^>]*\bt="e"[^>]*>.*?<v>([^<]*)</v>', xml, re.S):
+                            h.update(f"{cell}!{v};".encode())
     except (OSError, zipfile.BadZipFile, KeyError, safeio.Refused):
         return None   # unreadable: never merged, so the audit reports it
-    return h.hexdigest()
+    return h.hexdigest() if formulas else None   # no formulas: nothing to tell copies apart by, so never merged
 
 
 def workbook_copies(cfg):
@@ -275,7 +324,14 @@ def workbook_copies(cfg):
     out = {}
     for ps in groups.values():
         ps.sort(key=lambda p: (p not in registered, len(p.parts), str(p)))
-        out[ps[0]] = ps[1:]
+        # Each source's own file holds its own data (this week's log, last week's log): every one is audited.
+        # Only unregistered files (a backup, a copy elsewhere) are folded into the file they duplicate.
+        kept = [p for p in ps if p in registered] or ps[:1]
+        for p in kept:
+            out[p] = []
+        for p in ps:
+            if p not in out:
+                out[kept[0]].append(p)
     return out
 
 

@@ -45,3 +45,18 @@ Metric names for `measures`: `downtime`, `good`, `scrap`, `planned`, `availabili
 `planned_minutes` (see `data/metrics.json`). `record_for` marks the source the plant
 treats as the record; the dictionary can override it. `stage` places a source on a value
 stream stage (`data/value_streams.json` keys, e.g. `prod::Downtime`).
+
+Two optional settings:
+
+- `"entity_groups": {"Line 3": ["MILL-VX2-01", "MILL-VX2-02"]}` at the top level, beside `sources`, says which
+  machines a report's line, cell or area stands for. A report figure for "Line 3" is then compared with those
+  machines. Without it, a figure for an entity the data doesn't have is reported as "couldn't be compared",
+  never as a mismatch. Ask the person which machines make up each line; don't guess from names.
+- `"date_format": "%d/%m/%Y"` on a source whose dates are day/month/year. Without it, dates are read as ISO
+  (2026-11-25), Excel day numbers, 20261125 or US month/day/year, with or without a time. Rows whose date
+  can't be read are reported, not dropped silently.
+
+Availability in a report is checked the way an OEE report calculates it: (planned production time - downtime) /
+planned production time over the report's period, weighted by planned time, from the sources that are the record
+for each (less any downtime reasons your confirmed definition leaves out, such as changeovers). Only when the data
+lacks either one is an availability column averaged instead.

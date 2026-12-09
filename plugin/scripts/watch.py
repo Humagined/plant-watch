@@ -231,15 +231,19 @@ def run(cfg, state, as_of=None):
     state.mkdir(parents=True, exist_ok=True)
     safeio.remember(state, cfg)
     dictionary = read_json(state / "dictionary.json", {}).get("metrics", {})
-    facts = S.facts(cfg, as_of)
-    latest = max((f["date"] for f in facts), default=as_of)
-    as_of = as_of or latest
+    skipped = []
+    facts = S.facts(cfg, as_of, skipped)
+    exs = extractions(cfg, state)
+    latest = max((f["date"] for f in facts), default=None)
+    # With no data yet (reports only, at setup), the run is dated by the newest report, else today.
+    report_ends = [d for ex in exs for d in [S.to_date((ex.get("period") or {}).get("end"))] if d]
+    as_of = as_of or latest or max(report_ends, default=None) or date.today()
     notes, codes, hdrs = S.notes(cfg), S.codes(cfg), S.headers(cfg)
     findings = []
     findings += detect.definitions(cfg, facts, notes, dictionary)
     findings += detect.keys(cfg, facts, notes)
     findings += detect.anomalies(cfg, facts, dictionary)
-    findings += detect.reports(cfg, facts, extractions(cfg, state), dictionary)
+    findings += detect.reports(cfg, facts, exs, dictionary)
     links = link_states(cfg, state)
     findings += detect.links(cfg, links, sorted({f['date'] for f in facts}))
     findings += snapshot_drift(cfg, state, as_of, codes, hdrs)
@@ -248,6 +252,17 @@ def run(cfg, state, as_of=None):
         for p in S.files_for(cfg, src):
             if p.suffix.lower() in (".xlsx", ".xlsm"):
                 registered[p.name] = src.get("stage") or detect.stage_of(next(iter(src.get("measures", {}) or [None]), None))
+    for sid, fname, rows_, vals_ in skipped:
+        src = next(s for s in cfg["sources"] if s["id"] == sid)
+        findings.append({"kind": "dates_unread", "category": "keys", "metric": None, "stage": src.get("stage"),
+                         "onset": None, "sources": [sid], "rows": len(rows_),
+                         "title": f"{fname}: {len(rows_)} row(s) skipped because the date couldn't be read",
+                         "detail": (f"The {src['date']} column holds {', '.join(repr(v) for v in vals_)}"
+                                    f"{' and more' if len(rows_) > len(vals_) else ''} (rows {', '.join(map(str, rows_[:5]))}"
+                                    f"{', ...' if len(rows_) > 5 else ''}). These rows weren't compared."),
+                         "evidence": {"file": fname, "rows": rows_[:20], "values": vals_},
+                         "question": "How are dates written in this export? (For day/month/year, set its date_format.)",
+                         "id_parts": [sid, fname, "dates"]})
     data_files = S.data_files(cfg)
     for src, p, problem in data_files:
         if problem and p.suffix.lower() not in (".xlsx", ".xlsm"):       # the Excel audit reports those

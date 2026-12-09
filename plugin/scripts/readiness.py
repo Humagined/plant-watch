@@ -9,6 +9,7 @@ This measures the files that were read. It isn't a promise about an agent, or ab
 """
 
 import detect
+import ledger
 import sources as S
 
 MIN_CHECKS = 3
@@ -49,7 +50,7 @@ def combine(key, parts):
 
 
 def assess(cfg, facts, entries, dictionary, formula_cells, data_files=()):
-    active = [e for e in entries if e.get("active")]
+    active = [e for e in entries if ledger.is_open(e)]
     metrics = dictionary.get("metrics") or {}
     formulas = dictionary.get("formulas") or {}
 
